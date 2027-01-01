@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import patch
 
 import pymupdf as fitz
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
+
+from tests.ocr_fonts import latin_font
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('ocr_renderer', ROOT / 'src/local_pdf.py')
@@ -42,7 +44,7 @@ def fixture(path, text='合成标签', blocked=False, rotation=0, background='wh
     def xy(x, y):
         return ((x - region.x0) * sx, (y - region.y0) * sy)
     color = 'white' if background == 'black' else 'black'
-    font = ImageFont.truetype('C:/Windows/Fonts/times.ttf', 14)
+    font = latin_font(14, serif=True)
     draw.text(xy(label_box[0]+.5, label_box[1]+.5), 'SourceAB', font=font, fill=color)
     if blocked:
         # Adjacent chart grid/marker ink that is deliberately not OCR metadata.

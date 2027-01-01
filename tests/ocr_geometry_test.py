@@ -12,9 +12,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 import pymupdf as fitz
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 from tests.local_parser_test import parser
+from tests.ocr_fonts import latin_font
 from tests.ocr_layout_test import renderer, image_renderer, ROOT
 
 QUAD = [[100, 80], [162, 148], [136, 171], [74, 104]]
@@ -34,7 +35,7 @@ def figure_image(background='black'):
     draw.rectangle((73, 174, 220, 235), fill=ink)
     draw.rectangle((260, 280, 330, 330), fill=(30, 150, 210))
     letters = Image.new('RGBA', image.size)
-    font = ImageFont.truetype('C:/Windows/Fonts/arial.ttf', 25)
+    font = latin_font(25)
     # A synthetic curved dial word. Its outer box is not its font height.
     for i, char in enumerate(SOURCE):
         theta = math.radians(171 - i*10.1)
@@ -87,7 +88,7 @@ def real_ocr_fixture(path, rotation=0):
     """One small rasterised PDF for the packaged real parser / native bridge."""
     image = Image.new('RGB', (640, 480), 'white')
     strip = Image.new('RGBA', (420, 100))
-    font = ImageFont.truetype('C:/Windows/Fonts/arial.ttf', 52)
+    font = latin_font(52)
     ImageDraw.Draw(strip).text((20, 20), 'SAMPLE', fill='black', font=font)
     strip = strip.rotate(-40, expand=True, resample=Image.Resampling.BICUBIC)
     image.paste(strip, (80, 25), strip)

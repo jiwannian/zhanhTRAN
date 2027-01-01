@@ -11,8 +11,9 @@ import unittest
 
 import numpy as np
 import pymupdf as fitz
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
+from tests.ocr_fonts import latin_font
 from tests.ocr_shaped_test import ROOT, image_renderer, renderer
 
 
@@ -39,7 +40,7 @@ def fixture(path, rotation=0, background='white', translated_neighbor=False,
     def xy(x, y):
         return ((x-region.x0)*scale, (y-region.y0)*scale)
 
-    font = ImageFont.truetype('C:/Windows/Fonts/arial.ttf', max(4, round(4*scale)))
+    font = latin_font(max(4, round(4*scale)))
     draw.text(xy(BOX[0]+.3, BOX[1]+.5), 'UNIT#7', font=font, fill=ink, anchor='lt')
     draw.text(xy(LOWER[0]+.3, LOWER[1]+1.5), 'CODE#4', font=font, fill=ink, anchor='lt')
     # Graphic content must not be erased by an opaque enlarged rectangle.
