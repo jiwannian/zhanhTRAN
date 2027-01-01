@@ -64,7 +64,9 @@ python tools/package.py
 
 JS/Python 桥接测试通过 `ZHANHTRAN_PYTHON` 指定已安装依赖的 Python 绝对路径。未设置时，从 PATH 中的 `python` 读取 `sys.executable` 获取绝对路径。`ZHANHTRAN_CHROME` 可指定用于 UI 测试的 Chromium/Chrome，否则使用 Playwright Chromium。
 
-OCR 测试在 Windows 上使用微软雅黑、Arial 和 Times New Roman。在 Ubuntu 上可执行 `sudo apt-get install fonts-wqy-zenhei fonts-noto-cjk fonts-liberation` 安装 CI 使用的字体。文泉驿正黑用于生成中文 OCR 样本，也可用 `ZHANHTRAN_TEST_FONT` 指定样本字体。排版测试使用 Noto Sans CJK 的常规和粗体字形，英文样本使用 Liberation Sans 和 Serif。
+OCR 测试在 Windows 上使用微软雅黑、Arial 和 Times New Roman。在 Ubuntu 上可执行 `sudo apt-get install fonts-wqy-zenhei fonts-liberation` 安装 CI 使用的字体。中文 OCR 样本默认使用文泉驿正黑，也可用 `ZHANHTRAN_TEST_FONT` 指定样本字体。英文样本使用 Liberation Sans 和 Serif。
+
+**Linux 上的 PDF 导出仍有兼容问题。** 文泉驿正黑缺少独立粗体，部分测试还会收到 fontTools 的字体表诊断。安装 Noto Sans CJK 后，插件会优先选用该字体。在 [Ubuntu 测试](https://github.com/jiwannian/zhanhTRAN/actions/runs/53132734831)中，这种配置出现了 `PDF_LAYOUT_NUMERIC_INVALID` 和中文提取不完整的问题。请保留原件并检查导出的文字与版面。
 
 自动化测试使用合成输入及模拟供应商。构建结果为 `dist/zhanhTRAN-1.0.25.xpi`，相同源码与 Python 压缩运行环境可重现相同包字节。
 
