@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "zhanhTRAN",
-  "version": "1.0.23",
+  "version": "1.0.25",
   "description": "Custom-provider translation with local parsing and source-layout file output",
   "author": "zhanh",
   "homepage_url": "https://github.com/jiwannian/zhanhTRAN",

@@ -115,13 +115,14 @@ async function verify(){
    ['columnDefinitions','columnDefinitionFixtures'],['wrappedDefinitions','wrappedDefinitionFixtures'],
    ['styledDefinitions','styledDefinitionFixtures'],
    ['variantDefinitions','variantDefinitionFixtures'],['cachedVariantDefinitions','cachedVariantDefinitionFixtures'],
-   ['splitDefinitionKeys','splitKeyFixtures'],['unitDefinitions','unitDefinitionFixtures']];
+   ['splitDefinitionKeys','splitKeyFixtures'],['unitDefinitions','unitDefinitionFixtures'],
+   ['vectorDiagrams','diagramFixtures']];
   for(const [category,field] of groups){
    if(cfg.layoutGroups?.length&&!cfg.layoutGroups.includes(category))continue;
    report[category]=[];
    const real=['detectedQuadOCR','conditionalProse','fixedCaptions','fixedSymbols','prefixSymbols','paragraphFlow',
     'numberedFlow','raisedBaseline','definitionRows','columnDefinitions','wrappedDefinitions','styledDefinitions',
-    'variantDefinitions','splitDefinitionKeys','unitDefinitions'].includes(category);
+    'variantDefinitions','splitDefinitionKeys','unitDefinitions','vectorDiagrams'].includes(category);
    const active=real?realBridge:bridge;
    for(const fixture of cfg[field] || [])for(const order of ['original-left','translated-left']){
     report.stage=category+':'+fixture.source.split(/[\\/]/).pop()+':'+order;await write();
@@ -131,6 +132,9 @@ async function verify(){
      document.translated_pages=JSON.parse(JSON.stringify(document.pages));
      for(const page of document.translated_pages)for(const block of page.blocks){
       const text=block.text?.replace(/\s+/g,' ')||'';
+      if(category==='vectorDiagrams'&&Object.hasOwn(fixture.translations,text)){
+       block.text=fixture.translations[text];
+      }
       if(category==='detectedQuadOCR')for(const line of block.layout_lines || []){
        if(line.text==='SAMPLE')line.text='示例';
       }

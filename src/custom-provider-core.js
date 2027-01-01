@@ -173,13 +173,14 @@
   }
   function documentMarkdown(pages) {
     const cell=x=>String(x ?? '').replace(/\|/g,'&#124;').replace(/\r?\n/g,'<br>');
-    return pages.map(page=>'## Page '+page.number+'\n\n'+page.blocks.map(b=>{
+    return pages.map(page=>'## Page '+page.number+'\n\n'+page.blocks.filter(b=>!b.positioned_ocr).map(b=>{
       if(b.type==='table') {
         const rows=b.rows.map(row=>'| '+row.map(cell).join(' | ')+' |');
         if(rows.length) rows.splice(1,0,'| '+b.rows[0].map(()=>'---').join(' | ')+' |');
         return rows.join('\n');
       }
-      if(b.type==='figure') return '!['+b.id+']('+b.asset+')\n\n'+(b.text || '');
+      if(b.type==='figure') return '!['+b.id+']('+b.asset+')\n\n'+
+        (b.layout_lines?.some(l=>l.in_table) ? b.layout_lines.map(l=>l.text).join('\n') : b.text || '');
       return (b.type==='heading'?'#'.repeat(Math.min(6,b.level || 2))+' ':'')+(b.text || '');
     }).join('\n\n')).join('\n\n');
   }
@@ -257,13 +258,35 @@
   async function translateDocument(config,key,doc,options={}) {
     if(doc?.schema!==1 || !Array.isArray(doc.pages) || !doc.pages.length) throw new Error('结构化文档无效');
     const p=validate(config);const units=[];const mappings=[];
-    function add(text,path) {
+    function add(text,path,diagram=false) {
       if(typeof text!=='string' || !text.trim() || /^[\d\s.,%+\-]+$/.test(text)) return;
       const parts=chunk(text,options.maxChars ?? 4000);
-      for(let i=0;i<parts.length;i++) {const id='u'+units.length;units.push({id,text:parts[i]});mappings.push({id,path});}
+      for(let part of parts) {
+        const id='u'+units.length,literals=[];
+        if(diagram) {
+          // Use the existing checked marker protocol, restoring plain literals
+          // before the PDF renderer sees them. Never renumber source markup.
+          const mixed=/[a-z]/.test(part);
+          let index=0;
+          part=part.replace(/\[\[\/?[MS]\d+\]\]|\b[A-Z]{2,8}\b|\d+(?:[.,]\d+)*/g,value=>{
+            if(value.startsWith('[[') || (!mixed && /^[A-Z]/.test(value)))return value;
+            while(part.includes('[[M'+index+']]'))index++;
+            const marker='[[M'+(index++)+']]';
+            literals.push([marker,value]);
+            return marker;
+          });
+        }
+        units.push({id,text:part});mappings.push({id,path,literals});
+      }
     }
     doc.pages.forEach((page,pi)=>page.blocks.forEach((b,bi)=>{
-      if(b.toc_rows?.length)b.toc_rows.forEach((row,ri)=>add(row.text,[pi,bi,'toc_rows',ri]));
+      if(b.type==='table' && b.positioned_ocr) return;
+      if(b.diagram) {
+        if(b.diagram.retain || b.diagram.role==='acronym')return;
+        const field=typeof b.translation_text==='string'?'translation_text':'text';
+        add(b[field],[pi,bi,field],true);
+      }
+      else if(b.toc_rows?.length)b.toc_rows.forEach((row,ri)=>add(row.text,[pi,bi,'toc_rows',ri]));
       else if(typeof b.translation_text==='string')add(b.translation_text,[pi,bi,'translation_text']);
       else if(b.layout_runs?.length)b.layout_runs.forEach((run,ri)=>add(run.text,[pi,bi,'layout_runs',ri]));
       else if(b.type==='table') b.rows.forEach((row,ri)=>row.forEach((text,ci)=>add(b.cell_content?.[ri]?.[ci]?.translation_text || text,[pi,bi,'rows',ri,ci])));
@@ -313,7 +336,12 @@
       });
     } finally {options.signal?.removeEventListener('abort',abort);}
     const pages=JSON.parse(JSON.stringify(doc.pages));const grouped=new Map();
-    for(const mapping of mappings) {const label=JSON.stringify(mapping.path);const value=grouped.get(label)||'';grouped.set(label,value+translations.get(mapping.id));}
+    for(const {id,path,literals} of mappings) {
+      const label=JSON.stringify(path);
+      let value=translations.get(id);
+      for(const [marker,literal] of literals)value=value.replace(marker,literal);
+      grouped.set(label,(grouped.get(label)||'')+value);
+    }
     for(const [label,text] of grouped) {
       const [pi,bi,field,ri,ci]=JSON.parse(label);const block=pages[pi].blocks[bi];
       if(field==='rows') block.rows[ri][ci]=text;

@@ -8,6 +8,7 @@ import sys
 import re
 import unicodedata
 import copy
+from difflib import SequenceMatcher
 
 import numpy as np
 import pymupdf as fitz
@@ -20,14 +21,76 @@ _OCR = None
 _IMAGE_CACHE = {}
 
 
+def remove_text_annotations(page):
+    """The caller owns a transient document. Never save changes to the source."""
+    boxes = []
+    if isinstance(page, fitz.Page):
+        for xref, kind, *_ in page.annot_xrefs():
+            if kind == fitz.PDF_ANNOT_FREE_TEXT:
+                annot = page.load_annot(xref)
+                boxes.append(list(annot.rect))
+                page.delete_annot(annot)
+    return boxes
+
+
+def bounds_of(items):
+    box = fitz.Rect()
+    for item in items:
+        box |= fitz.Rect(item['bbox'])
+    return list(box)
+
+
+def visible_text(data, hidden=None):
+    """Keep invisible scan hints separate, including in later raw glyph clips."""
+    blocks = []
+    for block in data['blocks']:
+        if block['type'] != 0:
+            blocks.append(block)
+            continue
+        lines = []
+        for line in block['lines']:
+            spans = [s for s in line['spans'] if s.get('alpha', 255) != 0]
+            if len(spans) == len(line['spans']):
+                lines.append(line)
+                continue
+            if hidden is not None:
+                hints = [s for s in line['spans'] if s.get('alpha') == 0]
+                text = ''.join(s['text'] for s in hints).strip()
+                if text:
+                    hidden.append({'text':text, 'bbox':bounds_of(hints), 'spans':hints})
+            if spans:
+                lines.append({**line, 'spans':spans, 'bbox':bounds_of(spans)})
+        if lines:
+            blocks.append({**block, 'lines':lines, 'bbox':bounds_of(lines)})
+    return {**data, 'blocks':blocks}
+
+
 class PageAnalysis:
     """One text extraction and one lazy geometry scan per page, shared by regions."""
     def __init__(self, page):
         self.page = page
-        self.native = page.get_text('dict')
+        self.hidden = []
+        self.native = visible_text(page.get_text('dict'), self.hidden)
         self.raw = None
         self.clips = {}
         self.drawings = self.trace = self.tables = None
+        # A list marker may share a span with its body. Only the first body
+        # glyph gives a reliable boundary in a horizontally stretched scan.
+        numbered = [h for h in self.hidden if re.match(r'^(?:\d+[.)]|\([a-zA-Z0-9]+\))\s+\S',h['text'])]
+        if numbered:
+            starts = {}
+            for span in self.get_texttrace():
+                if span.get('type')==3:
+                    for code,_,(x,y),_ in span['chars']:
+                        if not chr(code).isspace():
+                            starts.setdefault(round(y,1),[]).append(x)
+            for hint in numbered:
+                marker = hint['text'].split()[0]
+                x0,_,x1,_ = hint['bbox']
+                row = starts.get(round(hint['spans'][0]['origin'][1],1),[])
+                xs = sorted(x for x in row if x0-.1<=x<x1)
+                if len(xs)>len(marker) and xs[len(marker)]-xs[len(marker)-1] > .5*hint['spans'][0]['size']:
+                    hint['body_start'] = xs[len(marker)]
 
     def __getattr__(self, name):
         return getattr(self.page, name)
@@ -38,7 +101,7 @@ class PageAnalysis:
         if kind == 'dict' and clip is None:
             return self.native
         if self.raw is None:
-            self.raw = self.page.get_text('rawdict', flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
+            self.raw = visible_text(self.page.get_text('rawdict', flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES))
         rect = fitz.Rect(clip) if clip is not None else self.rect
         key = tuple(rect)
         cached = self.clips.get((kind, key))
@@ -191,6 +254,9 @@ def native_metadata(page, block):
              'italic': sum(len(s['chars']) for s in spans if italic(s)) > count/2,
              'family': 'serif' if main.get('flags', 0) & 4 else 'sans-serif',
              'line_height': float(np.median(leading))/size if leading else 1.35}
+    if block.get('diagram'):
+        return {'style':{**style,'color':main.get('color',0)}, 'source_lines':[line['bbox'] for line in lines],
+                'fixed_bbox':bounds_of(lines)}
     rows = []
     for line in lines:
         chars = [c for s in line['spans'] for c in s['chars']]
@@ -261,10 +327,11 @@ def native_metadata(page, block):
             result['prefix']['kind'] = 'number'
         result['translation_text'] = first_text[prefix.end():] + ''.join('\n'+''.join(c['c'] for s in line['spans'] for c in s['chars']) for line in lines[1:])
         first_body = [c for c in first_chars[prefix.end():] if c['c'].strip()]
-        left = first_body[0]['bbox'][0] if first_body else box.x1
+        first_left = first_body[0]['bbox'][0] if first_body else box.x1
+        left = min([first_left] + [line['bbox'][0] for line in lines[1:]])
         # The marker has its own fixed region and must never be redacted as
         # part of the translated body.
-        lines[0] = {**lines[0], 'bbox': [left, lines[0]['bbox'][1], lines[0]['bbox'][2], lines[0]['bbox'][3]]}
+        lines[0] = {**lines[0], 'bbox': [first_left, lines[0]['bbox'][1], lines[0]['bbox'][2], lines[0]['bbox'][3]]}
     else:
         left = min(line['bbox'][0] for line in (lines[1:] or lines))
     result['body_left'] = left
@@ -393,6 +460,12 @@ def native_inline_math(page, box, kind):
     if hasattr(page, "get_drawings"):
         for drawing in page.get_drawings():
             rect = fitz.Rect(drawing["rect"]) + (-.2, -.2, .2, .2)
+            # A rule immediately below a word is not an inline minus sign.
+            if rect.height < size*.18 and rect.width >= size and any(
+                    abs(rect.y0-s['origin'][1]) < size*.23
+                    and s['bbox'][0] <= rect.x0+1 and s['bbox'][2] >= rect.x1-1
+                    and any(c['c'].isalpha() for c in s['chars']) for s in spans):
+                continue
             if fitz.Rect(box).contains(rect) and rect.width < size * 3 and rect.height < size * 1.4:
                 characters.append({"c": "", "bbox": list(rect), "math": True})
     changed = True
@@ -443,7 +516,8 @@ def native_inline_math(page, box, kind):
 def native_layout_runs(page, box, kind):
     """Keep equation glyphs / code indentation; translate only their prose labels."""
     native = [b for b in page.get_text("dict", clip=fitz.Rect(box) + (-.1, -.1, .1, .1))["blocks"] if b["type"] == 0]
-    lines = [line for block in native for line in block["lines"]]
+    lines = [line for block in native for line in block["lines"]
+             if any(s['text'].strip() for s in line['spans'])]
     text = "\n".join("".join(s["text"] for s in line["spans"]) for line in lines)
     if box[1] < 50 and box[2]-box[0] > page.rect.width*.7 and box[3]-box[1] < 18:
         return [{"text": "".join(s["text"] for s in line["spans"]), "bbox": list(line["bbox"])}
@@ -512,7 +586,9 @@ def native_layout_runs(page, box, kind):
                 current = None
         if current:
             runs.append(current)
-    hidden = [fitz.Rect(span["bbox"]) for span in page.get_texttrace() if span.get("type") == 3] if hasattr(page, "get_texttrace") else []
+    hidden = []
+    if not isinstance(page, PageAnalysis) and hasattr(page, "get_texttrace"):
+        hidden = [fitz.Rect(span["bbox"]) for span in page.get_texttrace() if span.get("type") == 3]
     return [{**run, "text": run["text"].strip(), "image_text": any(r.intersects(fitz.Rect(run["bbox"])) for r in hidden)}
             for run in runs if run["text"].strip()]
 
@@ -624,7 +700,7 @@ def native_definition_blocks(page, blocks):
     """
     eligible = [b for b in blocks if b.get('type') in ('paragraph','heading','footnote')
                 and b.get('extraction','pymupdf')=='pymupdf'
-                and not any(b.get(k) for k in ('definition','toc_rows','layout_runs'))]
+                and not any(b.get(k) for k in ('definition','toc_rows','layout_runs','diagram'))]
     if not eligible:
         return list(blocks)
     rows = native_text_rows(page,page.rect)
@@ -907,7 +983,63 @@ def image_tables(image, warnings, lines=None):
         return []
 
 
-def image_blocks(image, output, asset, bbox, warnings, native_lines=(), native_tables=()):
+def scan_text(line, hints):
+    """OCR locates visible ink. Only trust a matching hidden transcript."""
+    def normalized(s):
+        return ''.join(c for c in s.casefold() if c.isalnum())
+    box = fitz.Rect(line['bbox'])
+    value = normalized(line['text'])
+    match, best = None, .91
+    for hint in hints:
+        other = fitz.Rect(hint['bbox'])
+        if (box & other).get_area() < .48 * max(box.get_area(), other.get_area()):
+            continue
+        text = normalized(hint['text'])
+        if not text or not value or min(len(value),len(text)) < max(len(value),len(text))*.8:
+            continue
+        score = SequenceMatcher(None, value, text, autojunk=False).ratio()
+        if score > best:
+            match, best = hint, score
+    line['origin'] = 'image-ocr'
+    if match:
+        line.update(text=match['text'], origin='searchable-scan')
+        dominant = max(match['spans'], key=lambda s:len(s['text']))
+        line['style']['bold'] = bool(dominant['flags'] & 16)
+        label = re.match(r'^(?:\d+[.)]|\([a-zA-Z0-9]+\))\s+', line['text'])
+        if label and 'body_start' in match:
+            start = match['body_start']
+            if box.x0 < start < box.x1:
+                line['bbox'][0] = start
+                line['text'] = line['text'][label.end():]
+                line['marker'] = label[0].strip()
+    return line
+
+
+def scan_paragraphs(lines, bbox):
+    """Join aligned, full-width prose only. Tables and fields stay separate."""
+    result = []
+    width = bbox[2]-bbox[0]
+    for line in reading_order(lines):
+        a = result[-1] if result else None
+        if a and not (line['in_table'] or a['in_table'] or line.get('marker')):
+            prev = fitz.Rect(a['source_lines'][-1])
+            box = fitz.Rect(line['bbox'])
+            if (prev.width > width*.62 and box.width > width*.24 and box.width > box.height*5
+                    and len(a['text'])>28 and .72 < box.height/max(.1,prev.height) < 1.35
+                    and abs(box.x0-a['bbox'][0]) < prev.height*1.6
+                    and -.3*prev.height < box.y0-prev.y1 < .45*prev.height
+                    and not re.match(r'^(?:\d+[.)]|\(\w+\))\s',line['text'])):
+                a['text'] += ' '+line['text']
+                a['confidence'] = min(a.get('confidence',1),line.get('confidence',1))
+                a['source_lines'].append(line['bbox'])
+                a['bbox'] = list(fitz.Rect(a['bbox']) | box)
+                a.pop('quad',None)
+                continue
+        result.append({**line, 'source_lines':[line['bbox']]})
+    return result
+
+
+def image_blocks(image, output, asset, bbox, warnings, native_lines=(), native_tables=(), scan_hints=None):
     if image.width * image.height > 25_000_000:
         raise ValueError("IMAGE_PIXEL_LIMIT")
     path = output / asset
@@ -937,16 +1069,36 @@ def image_blocks(image, output, asset, bbox, warnings, native_lines=(), native_t
             if text and other and overlap and (text in other or other in text):
                 return True
         return False
-    selected = [line for line in lines if not already_native(line)
-                and not any(inside(line["bbox"], t["bbox"]) for t in tables)]
+    unique = [line for line in lines if not already_native(line)]
+    selected = [line for line in unique if not any(inside(line["bbox"], t["bbox"]) for t in tables)]
     text = "\n".join(line["text"] for line in selected)
     figure = {"type": "figure", "asset": asset, "text": text, "bbox": list(bbox),
               "extraction": "rapidocr", "ocr_lines": lines,
-              "layout_lines": [ocr_layout_line(line, bbox, sx, sy)
-                               for line in lines if not already_native(line)]}
+              "layout_lines": [ocr_layout_line(line, bbox, sx, sy) for line in unique]}
     scaled = [{**t, "bbox": scaled_box(t["bbox"]),
                "cells": [[scaled_box(cell) if cell else None for cell in row] for row in t.get("cells", [])]} for t in tables
               if not any(inside(scaled_box(t["bbox"]), region) for region in native_tables)]
+    if scan_hints is not None:
+        # Each physical line has one owner, even if there are several rows
+        # inside one unruled cell or a separate searchable text layer.
+        positioned = []
+        for line in figure['layout_lines']:
+            box = fitz.Rect(line['bbox'])
+            if any(inside(line['bbox'], t) for t in native_tables):
+                continue
+            if any((box & fitz.Rect(n['bbox'])).get_area() > box.get_area()*.55
+                   for n in native_lines if n['text'].strip()):
+                continue
+            line = scan_text(line, scan_hints)
+            line['in_table'] = any(inside(line['bbox'], t['bbox']) for t in scaled)
+            if not any((box & fitz.Rect(p['bbox'])).get_area() > .72*min(
+                    box.get_area(), fitz.Rect(p['bbox']).get_area()) for p in positioned):
+                positioned.append(line)
+        figure['layout_lines'] = scan_paragraphs(positioned, bbox)
+        figure['text'] = '\n'.join(l['text'] for l in figure['layout_lines'] if not l['in_table'])
+        for table in scaled:
+            if any(inside(l['bbox'],table['bbox']) for l in positioned):
+                table['positioned_ocr'] = True
     return [figure] + scaled
 
 
@@ -991,8 +1143,258 @@ def ruled_tables(image, lines):
 
 def page_image(page):
     scale = min(2, (12_000_000 / max(1, page.rect.width * page.rect.height)) ** 0.5)
-    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False, annots=False)
     return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+
+def diagram_geometry(page, tables):
+    """Find compact callouts and connected axis rules, excluding physical tables."""
+    frames, rules, paths, connectors = {}, [], [], []
+    for drawing in page.get_drawings():
+        box = fitz.Rect(drawing['rect'])
+        pad = .45 + (drawing.get('width') or 0)/2
+        obstacle = box + (-pad,-pad,pad,pad)
+        paths.append(obstacle)
+        if any(inside(box,t) for t in tables):
+            continue
+        items = drawing.get('items',[])
+        if len(items)==1 and items[0][0]=='re':
+            if (16<=box.width<=page.rect.width*.7 and 10<=box.height<=page.rect.height*.4
+                    and page.rect.contains(box)):
+                # Many writers paint the fill and the outline as separate paths.
+                key = tuple(round(x,1) for x in box)
+                frames[key] = box
+        elif (len(items)==1 and items[0][0]=='l' and max(box.width,box.height)>=16
+              and min(box.width,box.height)<1):
+            rules.append(obstacle)
+        elif items and items[0][0]=='l' and max(box.width,box.height)>=16:
+            connectors.append(obstacle)
+    frames = list(frames.values())
+    horizontal = [r for r in rules if r.width>r.height]
+    vertical = [r for r in rules if r.height>r.width]
+    axes = []
+    if len(rules)>=3 and len(horizontal)*len(vertical)<=10000:
+        axes = [h|v for h in horizontal for v in vertical if h.intersects(v)]
+    if not frames and not axes:
+        return [],[],[]
+    # A lone highlighted paragraph or decorative border is not a diagram.
+    if len(frames)==1 and not axes and not any(
+            (frames[0]+(-3,-3,3,3)).intersects(r) for r in rules+connectors):
+        return [],[],[]
+    # Ignore unrelated underlines and separators elsewhere on the page.
+    near_diagram = [r+(-40,-40,40,40) for r in frames+axes]
+    return frames, axes+[r for r in rules if any(r.intersects(a) for a in near_diagram)], paths
+
+
+def diagram_stacks(lines, barriers=()):
+    """Follow a column downwards. Equal baselines alone never imply one label."""
+    groups = []
+    for row in sorted(lines,key=lambda r:(r['y'],r['bbox'][0])):
+        matches = []
+        for group in groups:
+            last = group[-1]
+            size = max(row['size'],last['size'])
+            dy = row['y']-last['y']
+            dx = abs(row['center']-last['center'])
+            left = abs(row['bbox'][0]-last['bbox'][0])
+            if (.72*size<=dy<=1.7*size and (dx<=.68*size or left<=.35*size)
+                    and (row['acronym'] or abs(last['size']-row['size'])<.12*size)
+                    and not last['acronym']):
+                if any(last['y']<r.y0<row['y'] and r.x0<row['center']<r.x1
+                       and r.height<size*.6 for r in barriers):
+                    continue
+                matches.append((dy+min(dx,left),group))
+        if matches:
+            min(matches,key=lambda m:m[0])[1].append(row)
+        else:
+            groups.append([row])
+    return groups
+
+
+def diagram_line_parts(line):
+    """A single PDF line may contain several distant, separately drawn spans."""
+    if tuple(line.get('dir',(1,0)))!=(1,0):
+        yield line
+        return
+    spans = []
+    for span in line['spans']:
+        if spans and span['bbox'][0]-spans[-1]['bbox'][2]>1.4*span['size']:
+            yield {**line,'spans':spans,'bbox':bounds_of(spans)}
+            spans = []
+        spans.append(span)
+    if spans:
+        yield {**line,'spans':spans,'bbox':bounds_of(spans)}
+
+
+def diagram_blocks(page, text_blocks, tables):
+    """Separate visible diagram lines before unioning the PDF writer's blocks.
+
+    Source boxes are for text removal only. The rendering frame can be larger,
+    but must stay inside a callout or in an unobstructed horizontal strip.
+    """
+    frames, rules, paths = diagram_geometry(page,tables)
+    if not frames and not rules:
+        return [],text_blocks
+    cells = [[] for _ in frames]
+    loose, remainder, obstacles = [], [], [fitz.Rect(t) for t in tables]
+    obstacles.extend(fitz.Rect(b['bbox']) for b in page.native['blocks'] if b['type']==1)
+    if isinstance(page.page,fitz.Page):
+        obstacles.extend(a.rect for a in page.annots())
+        obstacles.extend(w.rect for w in page.widgets())
+    for block in text_blocks:
+        keep = [[]]
+        extracted = False
+        for line in (part for row in block['lines'] for part in diagram_line_parts(row)):
+            spans = [s for s in line['spans'] if s['text'].strip()]
+            if not spans:
+                continue
+            box = fitz.Rect(bounds_of(spans))
+            main = max(spans,key=lambda s:len(s['text'].strip()))
+            size = main['size']
+            text = ''.join(s['text'] for s in line['spans']).strip()
+            owner = next((i for i,f in enumerate(frames) if (f+(-1,-1,1,1)).contains(box)),None)
+            acronym = bool(re.fullmatch(r'\([A-Z][A-Z0-9/-]{1,14}\)',text))
+            reach = size*(4 if acronym else 1.6)
+            near = box+(-size*1.5,-reach,size*1.5,reach)
+            if (tuple(line.get('dir',(1,0)))!=(1,0) or any(inside(box,t) for t in tables)
+                    or any(re.search(r'math|symbol|dingbat',s['font'],re.I) for s in spans)
+                    or re.search(r'[=\u222b\u2211\u221a\ue000-\uf8ff]',text)
+                    or (owner is None and (box.width>page.rect.width*.38 or len(text)>60
+                        or re.match(r'^(?:fig(?:ure)?[. ]|table\s)\s*\d',text,re.I)
+                        or not any(near.intersects(r) for r in rules+frames)))):
+                keep[-1].append(line)
+                obstacles.append(box)
+                continue
+            row = {'text':text,'bbox':list(box),'center':(box.x0+box.x1)/2,
+                   'size':size,'y':main['origin'][1],'bold':bool(main.get('flags',0)&16),
+                   'acronym':acronym}
+            (loose if owner is None else cells[owner]).append(row)
+            extracted = True
+            if keep[-1]:
+                keep.append([])
+        if not extracted:
+            remainder.append(block)
+        else:
+            remainder.extend({**block,'lines':part,'bbox':bounds_of(part)} for part in keep if part)
+    if not any(cells) and len(loose)<3:
+        return [],text_blocks
+    result = []
+    def add(rows, role, group, frame=None, area=None):
+        source = bounds_of(rows)
+        meta = native_metadata(page,{'bbox':source,'diagram':True})
+        info = {'role':role,'group':group}
+        if not meta:
+            # Text without recoverable glyph positions cannot be safely erased.
+            info['retain'] = 'missing-glyph-geometry'
+            meta = {'fixed_bbox':source,'source_lines':[r['bbox'] for r in rows],
+                    'style':{'size':rows[0]['size']}}
+        if frame is not None:
+            info['frame'] = list(frame)
+        if area is not None:
+            info['area'] = list(area)
+        # Line indents in a centered stack are not hanging/list indents.
+        text = ' '.join(r['text'] for r in rows)
+        text = re.sub(r'(?<=\w)- (?=[a-z])','',text)
+        result.append({'type':'paragraph','extraction':'pymupdf','text':text,
+                       'bbox':source,**meta,'source_baseline':rows[0]['y'],
+                       'alignment':'center','flow_blocked':True,'diagram':info})
+    for i,(frame,rows) in enumerate(zip(frames,cells)):
+        if not rows:
+            continue
+        rows.sort(key=lambda r:r['y'])
+        group = 'box'+str(i)
+        inner = frame+(1,1,-1,-1)
+        if any(b['y']-a['y']<.65*min(a['size'],b['size']) for a,b in zip(rows,rows[1:])):
+            # Side by side labels inside one frame still need their own columns.
+            for j,stack in enumerate(diagram_stacks(rows)):
+                add(stack,'label',group+'-'+str(j),frame)
+            continue
+        if len(rows)>1 and (rows[0]['text'].endswith((':','：')) or
+                rows[0]['size']>rows[1]['size']*1.08 or (rows[0]['bold'] and not rows[1]['bold'])):
+            split = (rows[0]['bbox'][3]+rows[1]['bbox'][1])/2
+            add(rows[:1],'title',group,frame,fitz.Rect(inner.x0,inner.y0,inner.x1,split))
+            inner.y0 = split
+            rows = rows[1:]
+        add(rows,'body',group,frame,inner)
+    for i,rows in enumerate(diagram_stacks(loose,paths)):
+        group = 'label'+str(i)
+        if rows[-1]['acronym']:
+            add(rows[-1:],'acronym',group)
+            rows = rows[:-1]
+        if rows:
+            add(rows,'label',group)
+    diagram_fit_regions(result,paths,obstacles,page.rect)
+    return result,remainder
+
+
+def diagram_fit_regions(blocks, paths, obstacles, page_rect):
+    """Reserve both sides of each label symmetrically, independent of paint order."""
+    for block in blocks:
+        info = block['diagram']
+        box = fitz.Rect(block['fixed_bbox'])
+        size = block['style']['size']
+        frame = fitz.Rect(info['frame']) if 'frame' in info else None
+        # A frame's background/outline is allowed only inside its inset.
+        barriers = [r for r in paths if frame is None or not (
+                    r.contains(frame) and r.width-frame.width<4 and r.height-frame.height<4)]
+        barriers += obstacles
+        neighbours = [fitz.Rect(b['fixed_bbox']) for b in blocks if b is not block
+                      and b['diagram']['group']!=info['group']]
+        if 'area' in info:
+            area = fitz.Rect(info['area'])
+        else:
+            room = min(size*3,box.x0-page_rect.x0,page_rect.x1-box.x1)
+            if frame is not None:
+                room = min(room,box.x0-frame.x0-1,frame.x1-box.x1-1)
+            for r in barriers:
+                if r.y0<box.y1 and r.y1>box.y0:
+                    room = min(room,max(box.x0-r.x1,r.x0-box.x1)-.3)
+            for r in neighbours:
+                if r.y0<box.y1 and r.y1>box.y0:
+                    room = min(room,(max(box.x0-r.x1,r.x0-box.x1)-.6)/2)
+            room = max(0,room)
+            area = box+(-room,0,room,0)
+            # A font's descender box can touch the axis below its label.
+            # Keep the baseline and fit the actual ink clear of the stroke.
+            for r in barriers:
+                if area.intersects(r):
+                    if r.y0>=box.y1-size*.2:
+                        area.y1 = r.y0-.1
+                    elif r.y1<=box.y0+size*.2:
+                        area.y0 = r.y1+.1
+        if (area.is_empty or any(area.intersects(r) for r in barriers+neighbours)
+                or (frame is not None and not frame.contains(area))):
+            info['retain'] = 'unsafe-geometry'
+            area = box
+        info['area'] = list(area)
+
+
+def split_header_columns(block, body_size):
+    """Separate parallel title stacks and repeated field columns in one PDF block."""
+    lines = [l for l in block['lines'] if any(s['text'].strip() for s in l['spans'])]
+    if len(lines)<2:
+        return [block]
+    fields = sum(':' in ''.join(s['text'] for s in l['spans']) for l in lines)
+    if fields<2 and max(s['size'] for l in lines for s in l['spans']) < body_size*1.4:
+        return [block]
+    groups, right = [], -1e9
+    for line in sorted(lines, key=lambda l:l['bbox'][0]):
+        if line['bbox'][0] - right > body_size*1.3:
+            groups.append([])
+        groups[-1].append(line)
+        right = max(right,line['bbox'][2])
+    if len(groups)<2:
+        return [block]
+    result = []
+    for group in groups:
+        rows = []
+        for line in sorted(group,key=lambda l:l['bbox'][1]):
+            value = ''.join(s['text'] for s in line['spans'])
+            if not rows or (fields>=2 and ':' in value):
+                rows.append([])
+            rows[-1].append(line)
+        result.extend({**block,'lines':row,'bbox':bounds_of(row),'column':True} for row in rows)
+    return result
 
 
 def pdf_page(page, output, warnings):
@@ -1000,11 +1402,26 @@ def pdf_page(page, output, warnings):
     native = page.get_text("dict")
     text_blocks = [b for b in native["blocks"] if b["type"] == 0]
     visible = "".join(s["text"] for b in text_blocks for line in b["lines"] for s in line["spans"]).strip()
-    if len(visible) < 20:
-        return image_blocks(page_image(page), output, f"figures/page-{page.number + 1}.png", page.rect, warnings), True
+    images = [b for b in native['blocks'] if b['type']==1]
+    scan = not visible and len(images)==1 and (fitz.Rect(images[0]['bbox']) & page.rect).get_area()>=.9*page.rect.get_area()
+    if len(visible) < 20 and not (images and (visible or scan)) and not (
+            visible and any(diagram_geometry(page,[])[:2])):
+        return image_blocks(page_image(page), output, f"figures/page-{page.number + 1}.png",
+                            page.rect, warnings, scan_hints=page.hidden), True
     blocks = []
-    for table in page.find_tables().tables:
+    for table in (page.find_tables().tables if visible else []):
+        if page.hidden and not any(inside(l['bbox'],table.bbox) for b in text_blocks for l in b['lines']
+                                   if any(s['text'].strip() for s in l['spans'])):
+            continue
         rows = [[str(value or "") for value in row] for row in table.extract()]
+        # The table finder reads the unfiltered page. Rebuild only cells
+        # touched by hidden spans so they cannot re-enter the model request.
+        if page.hidden:
+            for values, row in zip(rows,table.rows):
+                for col,cell in enumerate(row.cells):
+                    if cell and any(inside(h['bbox'],cell) for h in page.hidden):
+                        values[col] = '\n'.join(''.join(c['c'] for s in line['spans']
+                            for c in s['chars']).strip() for line in native_text_rows(page,cell))
         blocks.append({"type": "table", "bbox": list(table.bbox), "rows": rows, "extraction": "pymupdf",
                        'table_header_rows':1 if table.header and not table.header.external and len(rows)>1 else 0,
                        "cells": [[list(cell) if cell else None for cell in row.cells] for row in table.rows]})
@@ -1012,14 +1429,34 @@ def pdf_page(page, output, warnings):
     native_lines = [{"bbox": line["bbox"], "text": "".join(s["text"] for s in line["spans"])}
                     for block in text_blocks for line in block["lines"]]
     # Image tables also mask an existing PDF OCR layer, avoiding duplicate cell paragraphs.
-    for index, block in enumerate(b for b in native["blocks"] if b["type"] == 1):
+    for index, block in enumerate(images):
         with Image.open(io.BytesIO(block["image"])) as image:
+            # get_text() clips the bounding box, but returns all image pixels.
+            # Use only the visible crop, otherwise chart labels shift vertically.
+            if block.get('transform'):
+                matrix = fitz.Matrix(block['transform'])
+                clip = fitz.Rect(block['bbox']) & page.rect
+                if clip.is_empty:
+                    continue
+                if matrix.b or matrix.c or matrix.a<=0 or matrix.d<=0:
+                    scale = min(2,(12_000_000 / max(1,clip.get_area()))**.5)
+                    pix = page.get_pixmap(matrix=fitz.Matrix(scale,scale),clip=clip,annots=False)
+                    image = Image.frombytes('RGB',(pix.width,pix.height),pix.samples)
+                elif not (fitz.Rect(0,0,1,1)*matrix).is_empty:
+                    crop = clip * ~matrix * fitz.Matrix(image.width,image.height)
+                    pixels = tuple(round(v) for v in crop)
+                    if pixels != (0,0,image.width,image.height):
+                        if pixels[2]<=pixels[0] or pixels[3]<=pixels[1]:
+                            continue
+                        image = image.crop(pixels)
+                block = {**block,'bbox':list(clip)}
             blocks.extend(image_blocks(image, output, f"figures/p{page.number + 1}-{index + 1}.png", block["bbox"],
-                                       warnings, native_lines, native_tables))
+                                       warnings, native_lines, native_tables, page.hidden))
     regions = [b["bbox"] for b in blocks if b["type"] == "table"]
     sizes = [s["size"] for b in text_blocks for line in b["lines"] for s in line["spans"] if s["text"].strip()]
     body_size = float(np.median(sizes)) if sizes else 11
-    for block in text_blocks:
+    diagram, text_blocks = diagram_blocks(page,text_blocks,regions)
+    for block in (part for b in text_blocks for part in split_header_columns(b,body_size)):
         lines = [line for line in block["lines"] if not any(inside(line["bbox"], region) for region in regions)]
         text = "\n".join("".join(s["text"] for s in line["spans"]) for line in lines).strip()
         if not text:
@@ -1034,16 +1471,21 @@ def pdf_page(page, output, warnings):
                 or (text.startswith("\\[") and text.endswith("\\]")):
             kind = "formula"
         blocks.append({"type": kind, "text": text, "bbox": list(block["bbox"]),
+                       **({'flow_blocked':True} if block.get('column') else {}),
                        "level": 1 if size > body_size * 1.7 else 2, "extraction": "pymupdf"})
     blocks = coalesce_native_blocks(page, blocks)
-    blocks = native_definition_blocks(page, blocks)
+    blocks = native_definition_blocks(page, blocks + diagram)
     for block in blocks:
-        if block["type"] not in {"figure", "formula"}:
+        if not block.get('diagram') and block["type"] not in {"figure", "formula"} and block.get("extraction")=="pymupdf":
             block.update(native_metadata(page, block))
     blocks = [join_native_paragraph(page,group) if len(group)>1 else group[0]
               for group in native_paragraph_groups(blocks)]
     for block in blocks:
-        if block["type"] not in {"figure", "formula"}:
+        if block.get('diagram'):
+            if not block['diagram'].get('retain'):
+                block.update(native_text_styles(page,block))
+            continue
+        if block["type"] not in {"figure", "formula"} and block.get("extraction")=="pymupdf":
             if block['type'] == 'table' and block.get('cells'):
                 spans = [s for b in page.get_text('dict', clip=fitz.Rect(block['bbox']))['blocks']
                          if b['type'] == 0 for line in b['lines'] for s in line['spans']]
@@ -1071,7 +1513,7 @@ def pdf_page(page, output, warnings):
                 block["type"] = "formula"
             if block['type'] not in ('formula','table','figure') and not block.get('layout_runs'):
                 block.update(native_text_styles(page, block))
-    return reading_order(blocks), False
+    return reading_order(blocks), scan
 
 
 def document_markdown(pages):
@@ -1120,9 +1562,11 @@ def parse_document(path, output_dir, max_pages=500, on_progress=None):
             for page in document:
                 rotation = page.rotation
                 page.set_rotation(0)
+                remove_text_annotations(page)
                 blocks, used_ocr = pdf_page(page, output, warnings)
                 pages.append({"number": page.number + 1, "width": page.rect.width,
-                              "height": page.rect.height, "rotation": rotation, "ocr": used_ocr, "blocks": blocks})
+                              "height": page.rect.height, "rotation": rotation, "ocr": used_ocr, "blocks": blocks,
+                              "layout_revision":3})
                 if on_progress:
                     on_progress(len(pages), len(document))
     else:

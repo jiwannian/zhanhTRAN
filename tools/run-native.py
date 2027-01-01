@@ -201,6 +201,12 @@ for kind,fresh,cached in (('list',numbered_fixtures,cached_numbered_fixtures),
         document=continuity_fixture.fixture(source,rotation,cached=True,kind=kind,next_page=kind=='list')
         (fixtures/(source.name+'.json')).write_text(json.dumps(document,ensure_ascii=False),encoding='utf-8')
         cached.append({'source':str(source),'rotation':rotation,'kind':kind})
+from tests import vector_diagram_test as diagram_fixture
+diagram_fixtures = []
+for rotation in (0,90):
+    source = fixtures/f'vector-diagram-{rotation}.pdf'
+    diagram_fixture.diagram_source(source,rotation)
+    diagram_fixtures.append({'source':str(source),'translations':diagram_fixture.TRANSLATIONS})
 from tests import definition_rows_test as definition_fixture
 definition_fixtures,cached_definition_fixtures,column_definition_fixtures,wrapped_definition_fixtures,styled_definition_fixtures=[],[],[],[],[]
 for mode,group in (('fresh',definition_fixtures),('cached',cached_definition_fixtures),
@@ -327,8 +333,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
+layout_only = os.environ.get('ZHANHTRAN_QA_LAYOUT_ONLY') == '1'
+server = None
+if not layout_only:
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 def manifest(name, identifier):
     return {'manifest_version': 2, 'name': name, 'version': '1.0.0', 'applications': {'zotero': {
         'id': identifier, 'strict_min_version': '9.0', 'strict_max_version': '10.*',
@@ -339,7 +348,8 @@ with zipfile.ZipFile(profile/'extensions'/'zhanhtran-qa@local.invalid.xpi', 'w',
 package_version = json.loads((ROOT/'manifest.json').read_text(encoding='utf-8'))['version']
 xpi_path = ROOT/'dist'/f'zhanhTRAN-{package_version}.xpi'
 config = {'xpi': str(xpi_path), 'version': package_version, 'fixtures': str(fixtures),
-          'provider': 'http://127.0.0.1:'+str(server.server_port), 'python': str(Path(os.sys.executable)),
+          'provider': 'http://127.0.0.1:'+str(server.server_port) if server else 'https://fixture.invalid',
+          'python': str(Path(os.sys.executable)),
           'tightFixtures':tight_fixtures, 'tightFixtureParser':str(fixture_parser),
           'geometryFixtures':geometry_fixtures,'tableFixtures':table_fixtures,
           'mixedFixtures':mixed_fixtures,'precisionFixtures':precision_fixtures,'cjkFixtures':cjk_fixtures,
@@ -356,7 +366,8 @@ config = {'xpi': str(xpi_path), 'version': package_version, 'fixtures': str(fixt
           'variantDefinitionFixtures':variant_fixtures,'cachedVariantDefinitionFixtures':cached_variant_fixtures,
           'splitKeyFixtures':split_key_fixtures,'unitDefinitionFixtures':unit_definition_fixtures,
           'layoutGroups':[v for v in os.environ.get('ZHANHTRAN_QA_GROUPS','').split(',') if v],
-          'layoutOnly':os.environ.get('ZHANHTRAN_QA_LAYOUT_ONLY')=='1'}
+          'diagramFixtures':diagram_fixtures,
+          'layoutOnly':layout_only}
 (profile/'native-config.json').write_text(json.dumps(config), encoding='utf-8')
 prefs = {'extensions.autoDisableScopes': 0, 'extensions.enabledScopes': 15, 'extensions.startupScanScopes': 15,
          'extensions.sideloadScopes': 15, 'extensions.zotero.dataDir': str(data), 'extensions.zotero.useDataDir': True,
@@ -400,7 +411,8 @@ with (qa/'stdout.txt').open('w', encoding='utf-8') as stdout, (qa/'stderr.txt').
                 'prefixSymbols':4,'cachedPrefixSymbols':4,'paragraphFlow':4,'cachedParagraphFlow':4,
                 'numberedFlow':4,'cachedNumberedFlow':4,'raisedBaseline':4,'cachedRaisedBaseline':4,
                 'definitionRows':4,'cachedDefinitionRows':4,'columnDefinitions':4,'wrappedDefinitions':4,'styledDefinitions':4,
-                'variantDefinitions':4,'cachedVariantDefinitions':4,'splitDefinitionKeys':4,'unitDefinitions':4}
+                'variantDefinitions':4,'cachedVariantDefinitions':4,'splitDefinitionKeys':4,'unitDefinitions':4,
+                'vectorDiagrams':4}
             if config['layoutGroups']:
                 assert set(config['layoutGroups'])<=set(expected_counts)
                 expected_counts={k:v for k,v in expected_counts.items() if k in config['layoutGroups']}
@@ -411,7 +423,9 @@ with (qa/'stdout.txt').open('w', encoding='utf-8') as stdout, (qa/'stderr.txt').
                     document=json.loads(Path(case['document']).read_text('utf-8'))
                     result={'report':case['report'],**case['files']}
                     fixed_fixture.check_fixed(TestCase(),Path(case['source']),document,result,case['order'])
-                    if category=='tableFlow':
+                    if category=='vectorDiagrams':
+                        diagram_fixture.check_diagram(TestCase(),document,result)
+                    elif category=='tableFlow':
                         table_fixture.TableFlowTests().check_cells(document,result)
                     elif category in ('tightOCR','mixedOCR','inkOCR','precisionOCR','cjkOCR','edgeOCR','quadOCR'):
                         fixed_fixture.check_fixed_ocr(TestCase(),Path(case['source']),document,result)
@@ -525,4 +539,5 @@ with (qa/'stdout.txt').open('w', encoding='utf-8') as stdout, (qa/'stderr.txt').
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=10)
-        server.shutdown()
+        if server:
+            server.shutdown()

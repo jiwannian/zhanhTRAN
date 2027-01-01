@@ -70,6 +70,21 @@ test('spaced dotted mixed-case and unit keys stay native and a missing Mtrs resp
   assert.deepEqual(b.prefix,doc.pages[0].blocks[i].prefix);
  });
 });
+test('a positioned scan table has only one translation per physical OCR line',async()=>{
+ const doc={schema:1,pages:[{number:1,blocks:[
+  {id:'i',type:'figure',asset:'scan.png',text:'',layout_lines:[
+    {text:'First',in_table:true,bbox:[2,2,90,12]},{text:'Next',in_table:true,bbox:[2,13,90,24]}]},
+  {id:'t',type:'table',positioned_ocr:true,rows:[['First\nNext']]}
+ ]}]};
+ const result=await C.translateDocument(C.DEFAULT,'fixture-key',doc,{fetch:async(_url,options)=>{
+   const units=JSON.parse(JSON.parse(options.body).messages.at(-1).content);
+   assert.deepEqual(units.map(x=>x.text),['First','Next']);
+   return envelope(units.map((x,i)=>({...x,text:['首行','次行'][i]})));
+ }});
+ assert.equal(result.original.match(/First/g).length,1);
+ assert.equal(result.translated.match(/首行/g).length,1);
+ assert.doesNotMatch(result.translated,/First|Next/);
+});
 test('image OCR lines are translated independently at unchanged source positions',async()=>{
  const doc={schema:1,pages:[{number:1,blocks:[{id:'image',type:'figure',text:'First\nSecond',
    layout_lines:[{text:'First',bbox:[0,0,100,12]},{text:'Second',bbox:[0,20,100,32]}]}]}]};
@@ -111,6 +126,24 @@ test('structured translation retains cell count, figure reference, formulas and 
  assert.equal(result.document.translated_pages[0].blocks[2].rows.length,2);
 });
 
+test('diagram groups keep independent IDs, literal numbers and acronyms through retries',async()=>{
+ const blocks=['Level 5:','VID, inspect at 1.5','Lower boundary','(LB)','Unsafe'].map((text,i)=>({
+  id:'b'+i,type:'paragraph',text,diagram:{role:i===3?'acronym':'label',group:i===3?2:i,retain:i===4}
+ }));
+ const calls=[];
+ const result=await C.translateDocument(C.DEFAULT,'fixture-key',{schema:1,pages:[{number:1,blocks}]},{
+  retryAttempts:4,retryDelayMs:1,fetch:async(_url,options)=>{
+   const units=unitsFrom(options);
+   calls.push(units.map(x=>x.text));
+   const texts=['第 [[M0]] 级：',calls.length===1?'漏掉数值':'[[M0]]，在 [[M1]] 检查','下边界'];
+   return envelope(units.toReversed().map(x=>({id:x.id,text:texts[Number(x.id.slice(1))]})));
+  }
+ });
+ assert.deepEqual(calls,[['Level [[M0]]:','[[M0]], inspect at [[M1]]','Lower boundary'],['[[M0]], inspect at [[M1]]']]);
+ const output=result.document.translated_pages[0].blocks;
+ assert.deepEqual(output.map(x=>x.text),['第 5 级：','VID，在 1.5 检查','下边界','(LB)','Unsafe']);
+ assert.deepEqual(output.map(x=>x.diagram),blocks.map(x=>x.diagram));
+});
 function envelope(units) {
  return {ok:true,status:200,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify(units)}}]})};
 }

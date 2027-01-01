@@ -12,6 +12,7 @@ import importlib.util
 from functools import lru_cache
 from pathlib import Path
 import sys
+import numpy as np
 
 import pymupdf as fitz
 
@@ -475,6 +476,15 @@ def page_units(page, before, after, report, fixed=False):
                     {'page':before['number'],'table_id':block['id'],**rejection})
     table_flow = any(item['table_grows'] for item in candidates.values())
     for block, translated in zip(before["blocks"], after["blocks"]):
+        diagram = block.get('diagram')
+        if diagram:
+            if diagram.get('retain'):
+                report.setdefault('retained_diagram_regions',[]).append({
+                    'page':before['number'],'ids':[block['id']],'bbox':block['bbox'],
+                    'reason':diagram['retain']})
+                continue
+            if diagram['role']=='acronym':
+                continue
         if block.get('toc_rows'):
             rows = translated.get('toc_rows', [])
             if len(rows) != len(block['toc_rows']):
@@ -518,8 +528,8 @@ def page_units(page, before, after, report, fixed=False):
             report["preserved_formulas"].append(block["id"])
             continue
         if block["type"] == "table":
-            if block.get("extraction") != "pymupdf" and any(b["type"] == "figure" and b.get("layout_lines")
-                    and fitz.Rect(b["bbox"]).contains(fitz.Rect(block["bbox"])) for b in before["blocks"]):
+            if block.get('positioned_ocr') or (block.get("extraction") != "pymupdf" and any(b["type"] == "figure" and b.get("layout_lines")
+                    and fitz.Rect(b["bbox"]).contains(fitz.Rect(block["bbox"])) for b in before["blocks"])):
                 report["positioned_image_tables"].append(block["id"])
                 continue
             if table_flow and block['id'] in candidates:
@@ -578,11 +588,14 @@ def page_units(page, before, after, report, fixed=False):
                         raise ValueError('PDF_TRANSLATION_INCOMPLETE')
                     if normalize(old["text"]) != normalize(new["text"]):
                         bounds = checked_rect(old['bbox'], page.rect)
-                        line = {**block, 'id': f"{block['id']}-ocr{i}", 'style': old.get('style', {})}
+                        line = {**block, 'id': f"{block['id']}-ocr{i}", 'style': old.get('style', {}),
+                                'source_lines':old.get('source_lines',[])}
                         units.append({**unit(page, line, new['text'], bounds, True),
+                                      'origin':old.get('origin'), 'confidence':old.get('confidence',1),
+                                      'in_table':old.get('in_table',False),
                                       'ocr_bounds': block['bbox'],
                                       'ocr_guards': [other['bbox'] for j, other in enumerate(old_lines) if j != i]})
-            elif normalize(block.get("text", "")) != normalize(translated.get("text", "")):
+            elif old_lines or normalize(block.get("text", "")) != normalize(translated.get("text", "")):
                 report["unplaced"].append(block["id"] + ":OCR_LINE_TRANSLATIONS_REQUIRED")
             continue
         field = 'translation_text' if 'translation_text' in block else 'text'
@@ -606,6 +619,10 @@ def page_units(page, before, after, report, fixed=False):
             if block and block.get('fixed_bbox') and not item['image']:
                 item['rect'] = checked_rect(block['fixed_bbox'],page.rect)
                 item.update(source_baseline=block.get('source_baseline'),alignment=block.get('alignment','left'))
+                if block.get('diagram'):
+                    item['source_rect'] = item['rect']
+                    item['diagram'] = block['diagram']
+                    item['rect'] = checked_rect(block['diagram']['area'],page.rect)
             elif item.get('native_run') or (item.get('table_cell') and not item['image']):
                 metadata = fixed_parser().native_metadata(page,{'bbox':list(item['rect'])})
                 item['style'] = metadata.get('style',{}) if item.get('native_run') and metadata.get('style') else {**metadata.get('style',{}),**item.get('style',{})}
@@ -617,6 +634,10 @@ def page_units(page, before, after, report, fixed=False):
                     item['bold'] = item['style'].get('bold',False)
             elif item['image']:
                 item['body_left'],item['indent'] = item['rect'].x0,0
+                if item.get('origin') and item['source_lines']:
+                    item['indent'] = item['source_lines'][0][0]-item['rect'].x0
+                    if item.get('in_table'):
+                        item['alignment'] = 'center'
         # Validate before any output is painted, including malformed caches.
         for item in units:
             try:
@@ -1727,11 +1748,44 @@ def fixed_definition_blocks(page,before,after,parser):
     return {**before,'blocks':planned},{**after,'blocks':result}
 
 
-def fixed_page_metadata(page, before, after):
+def fixed_page_metadata(page, before, after, excluded=()):
     """Upgrade schema-1 caches locally, without OCR or a document reparse."""
     before, after = copy.deepcopy(before), copy.deepcopy(after)
     parser = fixed_parser()
     analysis = parser.PageAnalysis(page)
+    if before.get('layout_revision',1) < 2:
+        # Old caches can interleave annotation text with real paragraphs or
+        # send the same scan through both the native and image paths.
+        for block in before['blocks']:
+            box = fitz.Rect(block['bbox'])
+            if block['type']=='figure':
+                continue
+            if (any(box.intersects(fitz.Rect(r)) for r in excluded)
+                    or (block.get('extraction')=='pymupdf' and any(
+                        parser.inside(h['bbox'],box) for h in analysis.hidden))):
+                error = ValueError('PDF_LAYOUT_REPARSE')
+                error.layout_failure = {'failed_page':before['number'],'region':block['id']}
+                raise error
+    if before.get('layout_revision',1)<3 or any(b.get('diagram') for b in before['blocks']):
+        # Rebuild clearances from the source, never from translated geometry.
+        regions = [b['bbox'] for b in before['blocks'] if b['type']=='table']
+        diagram,_ = parser.diagram_blocks(analysis,[b for b in analysis.native['blocks'] if b['type']==0],regions)
+        for block in before['blocks']:
+            if block['type'] not in ('paragraph','heading','footnote') or block.get('extraction','pymupdf')!='pymupdf':
+                continue
+            matches = [d for d in diagram if any(parser.inside(line,block['bbox']) for line in d['source_lines'])]
+            if block.get('diagram'):
+                if len(matches)!=1 or matches[0]['text']!=block['text']:
+                    error = ValueError('PDF_LAYOUT_INVALID')
+                    error.layout_failure = {'failed_page':before['number'],'region':block['id']}
+                    raise error
+                block.update(matches[0])
+            elif len(matches)>1:
+                # One old translation spans multiple owners. Never infer a
+                # split from translated word order or model line breaks.
+                error = ValueError('PDF_LAYOUT_REPARSE')
+                error.layout_failure = {'failed_page':before['number'],'region':block['id']}
+                raise error
     before,after = fixed_definition_blocks(analysis,before,after,parser)
     def substitute(text,tokens,region):
         for token in tokens:
@@ -1744,6 +1798,8 @@ def fixed_page_metadata(page, before, after):
                 raise error
         return text
     for block, target in zip(before['blocks'],after['blocks']):
+        if block.get('positioned_ocr') or block.get('diagram'):
+            continue
         if block['type']=='table' and block.get('cells') and not block.get('layout_runs'):
             contents = block.get('cell_content') or [[None for _ in row] for row in block['rows']]
             for ri,(cells,values) in enumerate(zip(block['cells'],block['rows'])):
@@ -1942,6 +1998,10 @@ def fixed_markup(item, original, scale, archive):
             fallback.setdefault(name,(p,set()))[1].add(char)
             markup = markup.replace(html.escape(char),'<span style="font-family:'+name[:-4]+'">'+html.escape(char)+'</span>')
         return markup
+    if item.get('diagram_lines'):
+        # Only plain labels without inline style/symbol reservations enter here.
+        content.append('<br/>'.join(prose(line) for line in item['diagram_lines']))
+        text = ''
     for part in re.split(r'(\[\[(?:M\d+|/?S\d+)\]\])',text):
         marker = re.fullmatch(r'\[\[(M\d+|/?S\d+)\]\]',part)
         if not marker:
@@ -2065,10 +2125,14 @@ def fixed_candidate(original, item, scale, color):
         if baseline is not None and (not isinstance(baseline,(int,float)) or not math.isfinite(baseline)):
             raise ValueError('PDF_LAYOUT_INVALID')
         natural = baseline-spans[0]['origin'][1] if baseline is not None and spans else minimum
+        if item.get('diagram') and (item['diagram']['role'] in ('title','body')
+                                    or len(item['source_lines'])>1):
+            natural = (minimum+maximum)/2
         if not math.isfinite(natural):
             raise ValueError('PDF_LAYOUT_NUMERIC_INVALID')
         y = min(max(natural,minimum),maximum)
         return {'data':data,'bounds':bounds,'offset':(x,y),'ink_bbox':list(union+(x,y,x,y)),
+                'line_count':len({round(s['origin'][1],2) for s in spans if s['text'].strip()}),
                 'token_boxes':{key:list(fitz.Rect(i['bbox'])+(x,y,x,y)) for key,i in zip(token_order,images)},
                 'scale':scale,'font_size':size}
 
@@ -2096,6 +2160,139 @@ def fit_fixed(original,item,color):
     return candidate
 
 
+def balance_diagram(original,item,candidate,color):
+    """Avoid one-word tails. Never trade font size or extra lines for balance."""
+    count = candidate['line_count']
+    value = re.sub(r'\s+',' ',item['text']).strip()
+    if (not 2<=count<=5 or not 8<=len(value)<=160 or not CJK_IDEOGRAPHS.search(value)
+            or item.get('text_styles') or item.get('inline_math')):
+        return candidate
+    # Keep Latin words, decimal numbers and closing punctuation together.
+    words = re.findall(r'(?:[a-zA-Z0-9]+(?:[./-][a-zA-Z0-9]+)*|.)[，。、：；！？）]* *',value)
+    widths = [sum(1 if CJK_TEXT.match(c) else .55 for c in w) for w in words]
+    lines = []
+    for remaining in range(count,1,-1):
+        target = sum(widths)/remaining
+        choices, width = [],0
+        for i in range(1,len(words)-remaining+2):
+            width += widths[i-1]
+            if width*candidate['font_size']>item['rect'].width:
+                break
+            score = abs(width-target)
+            if words[i-1].rstrip().endswith(('，','。','；','：')):
+                score -= target*.26
+            elif words[i-1].rstrip().endswith(('的','内','后','时')) or words[i].startswith(('需','并','且')):
+                score -= 1.45
+            elif i%2:
+                score += .25
+            choices.append((score,i))
+        if not choices:
+            return candidate
+        cut = min(choices)[1]
+        lines.append(''.join(words[:cut]).strip())
+        words,widths = words[cut:],widths[cut:]
+    lines.append(''.join(words).strip())
+    if not all(lines):
+        return candidate
+    probe = fixed_candidate(original,{**item,'diagram_lines':lines},candidate['scale'],color)
+    return probe if probe and probe['line_count']==count else candidate
+
+
+def scan_patch(original, box, bounds):
+    """Return a transparent repair for the letter ink only, or decline unsafe artwork."""
+    import cv2
+    from PIL import Image
+    pad = min(3,box.height*.24)
+    clip = (box+(-pad,-pad,pad,pad)) & bounds & original.rect
+    zoom = min(3.0, (3_000_000/max(1,clip.get_area()))**.5)
+    pix = original.get_pixmap(matrix=fitz.Matrix(zoom,zoom), clip=clip,
+                              colorspace=fitz.csRGB, alpha=False, annots=False)
+    if pix.width<3 or pix.height<3:
+        return None
+    rgb = np.frombuffer(pix.samples,np.uint8).reshape(pix.height,pix.width,3)
+    bg = np.median(rgb.reshape(-1,3),axis=0).astype(np.int16)
+    diff = np.max(np.abs(rgb.astype(np.int16)-bg),axis=2)
+    if np.mean(diff<25)<.47:
+        return None
+    ink = (diff>48).astype(np.uint8)
+    x0,y0,x1,y1 = box*fitz.Matrix(zoom,zoom) - (pix.x,pix.y,pix.x,pix.y)
+    h = y1-y0
+    # Descenders can touch the grid. Disconnect long horizontal rules at
+    # the boundary before measuring individual glyph components.
+    rules = cv2.morphologyEx(ink,cv2.MORPH_OPEN,np.ones((1,max(5,int(1.65*h))),np.uint8))
+    if np.any(rules[int(y0+h*.18):int(y1-h*.18)]):
+        return None
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(ink & (1-rules),8)
+    selected = np.zeros(count,np.uint8)
+    for k in range(1,count):
+        x,y,w,height,area = stats[k]
+        cx,cy = centers[k]
+        if area<2 or x+w<=x0 or x>=x1 or y+height<=y0 or y>=y1:
+            continue
+        # Rules near cell edges belong to the grid. If a line runs through
+        # the text or connects to an arrow, keep the entire label intact.
+        crossing = (x==0 or y==0 or x+w==pix.width or y+height==pix.height)
+        if crossing or w>h*3.5 or height>h*1.16 or (w>h and w>height*7):
+            if x+w>x0+h*.12 and x<x1-h*.12 and y+height>y0+h*.16 and y<y1-h*.16:
+                return None
+            continue
+        if x0<=cx<=x1 and y0<=cy<=y1:
+            selected[k] = 1
+    mask = selected[labels]
+    if not mask.any():
+        return None
+    # Fill the clear area between letters too. At fractional zoom a PDF
+    # viewer samples the soft mask and source bitmap on different grids.
+    # A tight per-glyph mask would reveal outlines along every edge.
+    keep = ink & (1-mask)
+    if np.mean(diff<16)>.62:
+        mask = np.ones_like(mask)
+    else:
+        mask = cv2.dilate(mask,np.ones((3,3),np.uint8),iterations=4)
+    mask[cv2.dilate(keep,np.ones((3,3),np.uint8))!=0] = 0
+    bg = np.median(rgb[diff<25],axis=0).astype(np.int16)
+    if min(bg)>=247:
+        bg[:] = 255
+    # Separate soft mask: premultiplied RGBA would leave black RGB under
+    # transparent pixels and visible dark halos in interpolating readers.
+    color,alpha = io.BytesIO(),io.BytesIO()
+    Image.new('RGB',(pix.width,pix.height),tuple(map(int,bg))).save(color,format='PNG')
+    Image.fromarray(mask*255).save(alpha,format='PNG')
+    return fitz.Rect(pix.irect)/zoom, color.getvalue(), tuple(float(v)/255 for v in bg),alpha.getvalue()
+
+
+def scan_repairs(original, item, units):
+    bounds = checked_rect(item['ocr_bounds'],original.rect)
+    if item['confidence']<.65:
+        return []
+    lines = [checked_rect(r,original.rect) for r in item['source_lines']]
+    for box in lines:
+        if not (item['rect']+(-.01,-.01,.01,.01)).contains(box):
+            raise ValueError('PDF_LAYOUT_INVALID')
+        for other in units:
+            if other is item:
+                continue
+            overlap = (box & other['rect']).get_area()
+            if overlap > min(box.get_area(),other['rect'].get_area())*.19:
+                return []
+    repairs = [scan_patch(original, box, bounds) for box in lines]
+    return repairs if all(repairs) else []
+
+
+def removal_regions(item):
+    if item.get('source_lines') and (item.get('prefix') or item.get('origin')
+            or (item.get('kind') in ('heading','paragraph','footnote') and not item.get('native_run')
+                and not item.get('toc') and not item.get('inline_math'))):
+        # A continuation may extend to the left of the first-line marker.
+        # Remove glyphs along each line instead of erasing the bounding union.
+        for line in item['source_lines']:
+            box = fitz.Rect(line) & item.get('source_rect',item['rect'])
+            if not box.is_empty:
+                yield box + (0,box.height*.25,0,-box.height*.25)
+    else:
+        yield item.get('redact_rect',item['rect'])
+
+
 def place_fixed_page(page,original,units,page_number,report):
     """PDF-only layout. No growth, flow, tracking, clipping or continuation."""
     prepared = []
@@ -2106,28 +2303,50 @@ def place_fixed_page(page,original,units,page_number,report):
                     or item.get('alignment','left') not in ('left','center','right','justify')
                     or item.get('style',{}).get('family','serif') not in ('serif','sans-serif','monospace')):
                 raise ValueError('PDF_LAYOUT_INVALID')
-            color = 'black'
-            background = background_for(original,item['rect']) if item['image'] else None
+            color = ('#%06x' % item['style']['color']) if item.get('diagram') else 'black'
+            repairs = []
+            if item.get('origin') and item.get('source_lines'):
+                repairs = scan_repairs(original,item,units)
+                if not repairs:
+                    report.setdefault('retained_image_regions',[]).append({
+                        'page':page_number,'ids':item['ids'],'bbox':list(item['rect']),
+                        'reason':'unsafe-ink-separation'})
+                    continue
+            background = repairs[0][2] if repairs else background_for(original,item['rect']) if item['image'] else None
             if background and sum(a*b for a,b in zip(background,(.2126,.7152,.0722)))<.5:
                 color = 'white'
-            prepared.append((item,fit_fixed(original,item,color),background))
+            candidate = fit_fixed(original,item,color)
+            if item.get('diagram'):
+                candidate = balance_diagram(original,item,candidate,color)
+            prepared.append((item,candidate,background,repairs))
         except ValueError as error:
             report['unplaced'].append({'page':page_number,'ids':item['ids'],'bbox':list(item['rect']),
                                       'source_font_size':item['size'],'reason':str(error)})
             raise
-    if units:
+    if prepared:
         page.clean_contents()
-        for item in units:
-            page.add_redact_annot(item.get('redact_rect',item['rect']),fill=None,cross_out=False)
+        for item,_,_,_ in prepared:
+            for rect in removal_regions(item):
+                page.add_redact_annot(rect,fill=None,cross_out=False)
         page.apply_redactions(images=0,graphics=0)
-    for item,candidate,background in prepared:
-        if background is not None:
+    for item,_,background,repairs in prepared:
+        if repairs:
+            for box,patch,_,alpha in repairs:
+                xref = page.insert_image(box,stream=patch,mask=alpha,keep_proportion=False,overlay=True)
+                # MuPDF may tag a grayscale PNG mask as ICCBased. PDF soft
+                # masks require DeviceGray, and Poppler rejects ICCBased here.
+                kind, ref = page.parent.xref_get_key(xref,'SMask')
+                if kind!='xref':
+                    raise ValueError('PDF_OUTPUT_INVALID')
+                page.parent.xref_set_key(int(ref.split()[0]),'ColorSpace','/DeviceGray')
+        elif background is not None:
             page.draw_rect(item['rect'],color=None,fill=background,overlay=True)
         # Native vector math is removed only from its old fragment, not from
         # neighbouring graphics, borders, captions or the rest of the page.
         for token in item.get('inline_math',[]):
             crop = checked_rect(token['bbox'],original.rect)
             page.draw_rect(crop,color=None,fill=background_for(original,crop),overlay=True)
+    for item,candidate,_,repairs in prepared:
         with fitz.open(stream=candidate['data'],filetype='pdf') as overlay:
             x,y = candidate['offset']
             destination = candidate['bounds']+(x,y,x,y)
@@ -2136,9 +2355,12 @@ def place_fixed_page(page,original,units,page_number,report):
             native_fragment(page,original,token['bbox'],fitz.Rect(candidate['token_boxes'][token['id']]))
         report['placements'].append({'page':page_number,'output_page':page_number,'continuation_index':0,
             'ids':item['ids'],'bbox':list(item['rect']),'fixed_bbox':list(item['rect']),
-            'source_bbox':list(item['rect']),'ink_bbox':candidate['ink_bbox'],'fit':'fixed-region',
+            'source_bbox':list(item.get('source_rect',item['rect'])),'ink_bbox':candidate['ink_bbox'],'fit':'fixed-region',
+            **({'diagram':item['diagram']} if item.get('diagram') else {}),
             'source_font_size':item['size'],'font_size':candidate['font_size'],'scale':candidate['scale'],
             'alignment':item.get('alignment','left'),'image_text':item['image'],
+            'removal_regions':[list(r) for r in removal_regions(item)],
+            **({'origin':item['origin']} if repairs else {}),
             'source_line_count':len(item.get('source_lines',[])),
             **({'definition':item['definition']} if item.get('definition') else {}),
             **{k:item[k] for k in ('table_id','table_row','table_column') if k in item},
@@ -2175,7 +2397,10 @@ def export_pdfs(source, document, output_dir, outputs=('translated', 'bilingual'
                 original[i].set_rotation(0)
                 if abs(original[i].rect.width - before["width"]) > .1 or abs(original[i].rect.height - before["height"]) > .1:
                     raise ValueError("PDF_LAYOUT_INVALID")
-                before,after = fixed_page_metadata(original[i],before,after)
+                excluded = fixed_parser().remove_text_annotations(original[i])
+                if excluded:
+                    report.setdefault('excluded_freetext',[]).append({'page':i+1,'count':len(excluded)})
+                before,after = fixed_page_metadata(original[i],before,after,excluded)
                 units = page_units(original[i], before, after, report, fixed=True)
                 translated.insert_pdf(original,from_page=i,to_page=i,links=False)
                 place_fixed_page(translated[i],original[i],units,i+1,report)

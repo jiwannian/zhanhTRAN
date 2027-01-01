@@ -146,6 +146,7 @@
         if(status.exitCode!==0 || !result?.ok){
           const labels={PDF_TEXT_DOES_NOT_FIT:'译文无法完整排入固定区域，具体区域已记录在 pdf-layout-failure.json',
             PDF_GLYPH_MISSING:'译文存在缺失字形，具体区域已记录在 pdf-layout-failure.json',
+            PDF_LAYOUT_REPARSE:'旧版缓存含混排的图形标签、批注或隐藏文字，请重新解析并翻译原 PDF',
             PDF_LAYOUT_NUMERIC_INVALID:'固定区域排版数值失效，具体区域已记录在 pdf-layout-failure.json',
             PDF_INLINE_SYMBOL_INVALID:'受保护符号不完整，具体区域已记录在 pdf-layout-failure.json',
             PDF_SOURCE_CHANGED:'原 PDF 已变化，请重新翻译',PDF_OCR_TRANSLATION_INCOMPLETE:'图片文字译文不完整，请重新翻译',
